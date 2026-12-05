@@ -30,7 +30,6 @@ struct Inner {
 #[derive(Debug)]
 struct Job {
     key: PathBuf,
-    build_dir: String,
     command: String,
     started: Instant,
     log: Arc<OnceLock<PathBuf>>,
@@ -70,9 +69,6 @@ pub(crate) struct DetachGuard {
 }
 
 pub(crate) struct JobInfo {
-    pub(crate) id: u64,
-    pub(crate) build_dir: String,
-    pub(crate) command: String,
     pub(crate) log: Option<PathBuf>,
     pub(crate) run_ms: u128,
     started: Instant,
@@ -146,7 +142,6 @@ impl JobTable {
             id,
             Job {
                 key,
-                build_dir: build_dir.clone(),
                 command: command.clone(),
                 started,
                 log: log.clone(),
@@ -213,9 +208,6 @@ impl JobTable {
                 State::Running(_) => {
                     let rx = job.tx.subscribe();
                     let info = JobInfo {
-                        id,
-                        build_dir: job.build_dir.clone(),
-                        command: job.command.clone(),
                         log: job.log.get().cloned(),
                         run_ms: job.started.elapsed().as_millis(),
                         started: job.started,

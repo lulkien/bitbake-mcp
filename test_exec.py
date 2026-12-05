@@ -97,10 +97,10 @@ for tool_name, expected in expected_annotations.items():
               "Destructive:" in tool.get("description", ""), tool.get("description", ""))
 
 wait_schema = listed_by_name.get("job_wait", {}).get("inputSchema", {})
-check("job_wait schema requires job_id and allows optional wait_secs",
+check("job_wait schema requires job_id and allows optional timeout",
       wait_schema.get("required") == ["job_id"]
-      and "wait_secs" in wait_schema.get("properties", {})
-      and "wait_secs" not in wait_schema.get("required", []), str(wait_schema))
+      and "timeout" in wait_schema.get("properties", {})
+      and "timeout" not in wait_schema.get("required", []), str(wait_schema))
 
 # The sourced command display must quote an init path exactly as the shell does.
 space_dir = os.path.join(BASE, "init path")
@@ -799,17 +799,17 @@ check("detached same build dir returns BUSY with the existing job id",
       and set(logs()) == logs_before_busy, f"{busy} / {busy_slash}")
 other, _ = job_call(jp, jsend, "bitbake_recipe", {"recipe":"otherbuild","build_dir":SH["other_build_dir"]}, 103)
 check("other build dir is not BUSY", other.get("ok") is True and other.get("status") != "running", str(other))
-still_running, _ = job_call(jp, jsend, "job_wait", {"job_id":job_id,"wait_secs":1}, 104)
+still_running, _ = job_call(jp, jsend, "job_wait", {"job_id":job_id,"timeout":1}, 104)
 check("job_wait timeout returns running", still_running.get("status") == "running" and still_running.get("job_id") == job_id, str(still_running))
-check("job_wait running includes command and build_dir",
-      still_running.get("command") == "bitbake sleep-5"
-      and still_running.get("build_dir") == BUILD, str(still_running))
+check("job_wait running payload is compact",
+      still_running.get("ok") is True and "elapsed_seconds" in still_running
+      and not {"command", "build_dir", "stdout", "stderr", "digest", "error_tail"} & set(still_running), str(still_running))
 
 # Cancelling the wait request itself must not cancel the server-owned job.
-jsend({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"job_wait","arguments":{"job_id":job_id,"wait_secs":30}}})
+jsend({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"job_wait","arguments":{"job_id":job_id,"timeout":30}}})
 time.sleep(.1)
 jsend({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":105}})
-still_running, _ = job_call(jp, jsend, "job_wait", {"job_id":job_id,"wait_secs":1}, 106)
+still_running, _ = job_call(jp, jsend, "job_wait", {"job_id":job_id,"timeout":1}, 106)
 check("cancelling job_wait leaves the command running", still_running.get("status") == "running" and not pid_gone(slow_pidfile), str(still_running))
 
 cancelled, cancel_raw = job_call(jp, jsend, "job_cancel", {"job_id":job_id}, 107)
@@ -821,7 +821,7 @@ for _ in range(100):
 check("job_cancel kills the process group and removes partial logs",
       cancelled.get("status") == "cancelled" and gone and not os.path.exists(log_path)
       and not os.path.exists(os.path.splitext(log_path)[0] + ".err"), str(cancelled))
-cancel_wait, cancel_wait_raw = job_call(jp, jsend, "job_wait", {"job_id":job_id,"wait_secs":1}, 108)
+cancel_wait, cancel_wait_raw = job_call(jp, jsend, "job_wait", {"job_id":job_id,"timeout":1}, 108)
 cancel_repeat, _ = job_call(jp, jsend, "job_cancel", {"job_id":job_id}, 109)
 check("cancelled job_wait is an isError CANCELLED and cancel is idempotent",
       cancel_wait.get("error_code") == "CANCELLED" and cancel_wait_raw.get("result",{}).get("isError") is True
@@ -830,7 +830,7 @@ check("cancelled job_wait is an isError CANCELLED and cancel is idempotent",
 # A wait already in flight is woken by job_cancel; concurrent cancels both settle.
 concurrent, _, concurrent_pid = launch_sleep(jp, jsend, "bitbake_recipe", "sleep-5", 110)
 concurrent_id = concurrent.get("job_id", 0)
-jsend({"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"job_wait","arguments":{"job_id":concurrent_id,"wait_secs":30}}})
+jsend({"jsonrpc":"2.0","id":111,"method":"tools/call","params":{"name":"job_wait","arguments":{"job_id":concurrent_id,"timeout":30}}})
 jsend({"jsonrpc":"2.0","id":112,"method":"tools/call","params":{"name":"job_cancel","arguments":{"job_id":concurrent_id}}})
 both = recv_job_ids(jp, {111,112})
 wait_payload = json.loads(both[111]["result"]["content"][0]["text"]) if 111 in both else {}
@@ -847,32 +847,46 @@ double_payloads = [json.loads(double_replies[i]["result"]["content"][0]["text"])
 check("back-to-back job_cancel calls both settle", len(double_payloads) == 2 and all(x.get("status") == "cancelled" for x in double_payloads) and wait_pid_gone(double_pid), str(double_payloads))
 
 finished_start, _, finished_pid = launch_sleep(jp, jsend, "bitbake_recipe", "sleep-1", 130)
-finished, _ = job_call(jp, jsend, "job_wait", {"job_id":finished_start.get("job_id"),"wait_secs":5}, 131)
-finished_again, _ = job_call(jp, jsend, "job_wait", {"job_id":finished_start.get("job_id"),"wait_secs":1}, 132)
+finished, _ = job_call(jp, jsend, "job_wait", {"job_id":finished_start.get("job_id"),"timeout":5}, 131)
+finished_again, _ = job_call(jp, jsend, "job_wait", {"job_id":finished_start.get("job_id"),"timeout":1}, 132)
 finished_cancel, _ = job_call(jp, jsend, "job_cancel", {"job_id":finished_start.get("job_id")}, 133)
 compare_a, compare_b = dict(finished), dict(finished_again)
 compare_a.pop("elapsed_ms", None); compare_b.pop("elapsed_ms", None)
-check("job_wait returns finished result with stable payload and run_ms", finished.get("status") == "finished" and finished.get("ok") is True and finished.get("exit_code") == 0 and finished.get("run_ms", 0) >= 1000 and compare_a == compare_b, str(finished))
-check("job_cancel on a finished job returns its stored result", finished_cancel.get("status") == "finished" and finished_cancel.get("run_ms") == finished.get("run_ms"), str(finished_cancel))
+check("job_wait returns finished result with stable payload and run_ms", finished.get("status") == "completed" and finished.get("ok") is True and finished.get("elapsed_seconds", 0) >= 1 and "stdout" not in finished and "error_tail" not in finished and compare_a == compare_b, str(finished))
+check("job_cancel on a finished job returns its stored result", finished_cancel.get("status") == "finished" and finished_cancel.get("run_ms", 0) >= 1000, str(finished_cancel))
 
-missing, _ = job_call(jp, jsend, "job_wait", {"job_id":1,"wait_secs":1}, 134)
-bad0, bad0_raw = job_call(jp, jsend, "job_wait", {"job_id":1,"wait_secs":0}, 135)
-bad51, bad51_raw = job_call(jp, jsend, "job_wait", {"job_id":1,"wait_secs":51}, 136)
+missing, _ = job_call(jp, jsend, "job_wait", {"job_id":1,"timeout":1}, 134)
+bad0, bad0_raw = job_call(jp, jsend, "job_wait", {"job_id":1,"timeout":0}, 135)
+bad51, bad51_raw = job_call(jp, jsend, "job_wait", {"job_id":1,"timeout":56}, 136)
 badid, badid_raw = job_call(jp, jsend, "job_wait", {"job_id":"abc"}, 137)
 check("unknown job returns NOT_FOUND", missing.get("error_code") == "NOT_FOUND", str(missing))
-check("wait_secs 0/51 and malformed job id return INVALID_ARGUMENT", all(x.get("error_code") == "INVALID_ARGUMENT" for x in (bad0,bad51,badid)) and all(r.get("result",{}).get("isError") is True for r in (bad0_raw,bad51_raw,badid_raw)), f"{bad0} / {bad51} / {badid}")
+check("timeout 0/56 and malformed job id return INVALID_ARGUMENT", all(x.get("error_code") == "INVALID_ARGUMENT" for x in (bad0,bad51,badid)) and all(r.get("result",{}).get("isError") is True for r in (bad0_raw,bad51_raw,badid_raw)), f"{bad0} / {bad51} / {badid}")
+
+failing_start, _, _ = launch_sleep(jp, jsend, "bitbake_recipe", "slowfail-1", 150)
+failing, _ = job_call(jp, jsend, "job_wait", {"job_id":failing_start.get("job_id"),"timeout":5}, 151)
+tail = failing.get("error_tail", "").splitlines()
+check("failed job_wait is compact: status, progress, 30-line error tail, log",
+      failing.get("status") == "failed" and failing.get("ok") is False
+      and failing.get("progress") == "Currently 1 running tasks (3 of 9)"
+      and len(tail) == 30 and tail[-1] == "ERROR: boom 40" and os.path.isfile(failing.get("log", ""))
+      and not {"stdout", "stderr", "digest", "command"} & set(failing), str(failing))
+early_start, _, _ = launch_sleep(jp, jsend, "bitbake_recipe", "sleep-1", 152)
+t0 = time.time()
+early, _ = job_call(jp, jsend, "job_wait", {"job_id":early_start.get("job_id")}, 153)
+check("job_wait returns as soon as the job finishes, not at its default timeout",
+      early.get("status") == "completed" and time.time() - t0 < 10, f"{time.time() - t0:.1f}s {early}")
 
 retained_ids = []
 for index in range(17):
     result, _, _ = launch_sleep(jp, jsend, "bitbake_recipe", "sleep-0.4", 160 + index * 2)
     retained_ids.append(result.get("job_id"))
-    completed, _ = job_call(jp, jsend, "job_wait", {"job_id":result.get("job_id"),"wait_secs":2}, 161 + index * 2)
-    if completed.get("status") != "finished": break
-oldest, _ = job_call(jp, jsend, "job_wait", {"job_id":retained_ids[0],"wait_secs":1}, 200)
-newest, _ = job_call(jp, jsend, "job_wait", {"job_id":retained_ids[-1],"wait_secs":1}, 201)
+    completed, _ = job_call(jp, jsend, "job_wait", {"job_id":result.get("job_id"),"timeout":2}, 161 + index * 2)
+    if completed.get("status") != "completed": break
+oldest, _ = job_call(jp, jsend, "job_wait", {"job_id":retained_ids[0],"timeout":1}, 200)
+newest, _ = job_call(jp, jsend, "job_wait", {"job_id":retained_ids[-1],"timeout":1}, 201)
 check("finished jobs retain the newest 16 in FIFO order",
       len(retained_ids) == 17 and oldest.get("error_code") == "NOT_FOUND"
-      and newest.get("status") == "finished", f"{oldest} / {newest}")
+      and newest.get("status") == "completed", f"{oldest} / {newest}")
 
 # The server owns detached jobs across request cancellation, but not across its own exit.
 eof_result, _, eof_pid = launch_sleep(jp, jsend, "bitbake_recipe", "sleep-30", 140)

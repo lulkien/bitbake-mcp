@@ -72,7 +72,7 @@ explicitly when several build trees exist):
 | `devtool_upgrade` | `recipe`, `version?`, `srcrev?`, `srcbranch?`, `no_patch?` | upgrade a recipe in the workspace |
 | `devtool_update_recipe` | `recipe`, `mode?`, `append?` (absolute directory), `dry_run?`, `no_remove?` | write workspace changes to the original layer or an append layer; dry-run first |
 | `devtool_finish` | `recipe`, `destination` (layer name or absolute directory), `mode?`, `dry_run?`, `no_clean?` | write changes into a layer and remove the workspace entry; dry-run first |
-| `job_wait` | `job_id`, `wait_secs?` (1–50, default 50) | wait for a detached job; returns its final result or running status |
+| `job_wait` | `job_id`, `timeout?` (1–55 s, default 45) | block until a detached job finishes or `timeout` elapses; returns a compact status (`running`/`completed`/`failed`, progress, log path, error tail on failure) |
 | `job_cancel` | `job_id` | stop a detached job; destructive |
 
 ## Destructive tools
@@ -122,9 +122,28 @@ through independent build failures, and `dump_signatures: "printdiff"` (`-S`)
 helps explain why a task would rerun.
 
 **Wait for a long build.** A command still running after 50 seconds returns
-`status: "running"` and a `job_id`. Call `job_wait` with that id to wait up to
-50 seconds at a time; repeat while it returns `status: "running"`. Use
-`job_cancel` to stop the process group and remove its partial log. A client
+`status: "running"` and a `job_id`. `job_wait` blocks up to `timeout` seconds
+and returns early when the job ends. Its reply is compact: `status`
+(`running`, `completed`, `failed`), `elapsed_seconds`, `progress` (e.g.
+`Currently 1 running tasks (2147 of 2204)`), the `log` path, and for `failed`
+the last 30 lines in `error_tail`. Open `log` only if you need more.
+
+**`job_wait` budget — strict, per turn.**
+
+- After launching a build, call `job_wait(job_id=..., timeout=50)` **at most 2
+  times** in the turn, to confirm it gets through parsing, setscene and the
+  first tasks without an immediate error.
+- Still `running` after 1–2 calls (~50–100 s): **stop polling now.** Report the
+  `job_id` and the `progress` line to the user and end the turn. Never loop
+  `job_wait` until a long build finishes.
+- `failed` or `completed` ends the wait at once: report it, with `error_tail`
+  or the `log` path.
+
+**Checking on a job later.** When the user asks about an active `job_id`, call
+`job_wait(job_id=..., timeout=50)` **once**, summarize `progress` or the
+failure tail, and hand control back if it is still `running`.
+
+Use `job_cancel` to stop the process group and remove its partial log. A client
 timeout before the initial call returns a job id cancels the command; after
 detachment, cancelling `job_wait` only cancels the wait. Once the initial call
 returns a job id, the server owns the build. `BUSY` means a detached job already

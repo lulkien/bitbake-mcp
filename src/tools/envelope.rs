@@ -38,6 +38,27 @@ pub(super) fn running_job(
     Value::Object(payload.as_object().cloned().unwrap_or_default()).to_string()
 }
 
+/// The compact `job_wait` payload: `status` is `running`, `completed` or
+/// `failed`; `error_tail` is set only for `failed`. Full output stays in `log`.
+pub(super) fn job_state(
+    id: u64,
+    status: &str,
+    run_ms: u128,
+    progress: Option<String>,
+    log: Option<&str>,
+    error_tail: Option<String>,
+) -> String {
+    let mut payload = json!({"ok":status != "failed","status":status,"job_id":id,
+        "elapsed_seconds":run_ms / 1000});
+    let object = payload.as_object_mut().expect("object envelope");
+    for (key, value) in [("progress", progress), ("log", log.map(str::to_string)), ("error_tail", error_tail)] {
+        if let Some(value) = value {
+            object.insert(key.into(), json!(value));
+        }
+    }
+    payload.to_string()
+}
+
 pub(super) fn finished_job(id: u64, done: &crate::jobs::Done) -> String {
     if done.cancelled {
         return json!({"ok":true,"status":"cancelled","job_id":id,

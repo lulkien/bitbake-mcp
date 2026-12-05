@@ -4,12 +4,13 @@
 mod argv;
 mod envelope;
 mod handler;
+mod progress;
 mod requests;
 
 use crate::jobs::{self, JobStatus, JobTable};
 use crate::{config, digest, exec, validation};
 use envelope::{
-    busy_job, cancelled_job_wait, finished_job, missing_job, running_job, validation_error,
+    busy_job, cancelled_job_wait, finished_job, job_state, missing_job, running_job, validation_error,
 };
 use requests::{
     BitbakeRecipeReq, BuildDirReq, DeployTargetReq, DevtoolAddReq, DevtoolBuildImageReq,
@@ -18,14 +19,22 @@ use requests::{
     DevtoolUpdateRecipeReq, DevtoolUpgradeReq, JobCancelReq, JobWaitReq,
 };
 use rmcp::{
+    RoleServer,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::ProgressNotificationParam,
+    service::RequestContext,
     tool, tool_router,
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+/// `job_wait` blocks at most this long: under a 60 s client request timeout.
+const MAX_WAIT_SECS: u64 = 55;
+const DEFAULT_WAIT_SECS: u64 = 45;
+const PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub(crate) struct BitBakeServer {
@@ -639,43 +648,61 @@ impl BitBakeServer {
         self.run_cmd("devtool", args, build_dir).await
     }
 
-    /// Wait briefly for a detached BitBake/devtool job and return its result.
+    /// Block for a detached BitBake/devtool job and return a compact status.
     #[tool(
-        description = "Wait up to wait_secs (default 50, maximum 50) for a background job, then return its final result or status running. Read-only: never changes the job.",
+        description = "Block up to timeout seconds (default 45, maximum 55) for a background job; returns early when it finishes. Returns a compact status: job_id, status (running|completed|failed), elapsed_seconds, the latest task progress line, the log path, and for failed jobs the last 30 lines of output. Read-only: never changes the job.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     async fn job_wait(
         &self,
-        Parameters(JobWaitReq { job_id, wait_secs }): Parameters<JobWaitReq>,
+        Parameters(JobWaitReq { job_id, timeout }): Parameters<JobWaitReq>,
+        context: RequestContext<RoleServer>,
     ) -> String {
-        if let Some(seconds) = wait_secs.filter(|seconds| !(1..=50).contains(seconds)) {
+        if let Some(seconds) = timeout.filter(|seconds| !(1..=MAX_WAIT_SECS).contains(seconds)) {
             return envelope::error_result(
                 "INVALID_ARGUMENT",
-                format!("wait_secs must be between 1 and 50; got {seconds}"),
+                format!("timeout must be between 1 and {MAX_WAIT_SECS}; got {seconds}"),
             )
             .to_string();
         }
-        match self
-            .jobs
-            .wait(job_id, Duration::from_secs(wait_secs.unwrap_or(50)))
-            .await
-        {
+        let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(DEFAULT_WAIT_SECS));
+        let token = context.meta.get_progress_token();
+        // Wait in slices so a client that sent a progressToken hears from us
+        // every PROGRESS_EVERY and can reset its request timeout.
+        let status = loop {
+            let slice = deadline.saturating_duration_since(Instant::now()).min(PROGRESS_EVERY);
+            match self.jobs.wait(job_id, slice).await {
+                Some(JobStatus::Running(info)) if Instant::now() < deadline => {
+                    if let Some(token) = &token {
+                        let mut ping = ProgressNotificationParam::new(token.clone(), (info.run_ms / 1000) as f64);
+                        ping.message = progress::progress_line(info.log.as_deref()).await;
+                        let _ = context.peer.notify_progress(ping).await;
+                    }
+                }
+                other => break other,
+            }
+        };
+        match status {
             None => missing_job(job_id),
             Some(JobStatus::Finished(done)) if done.cancelled => cancelled_job_wait(job_id, &done),
-            Some(JobStatus::Finished(done)) => finished_job(job_id, &done),
-            Some(JobStatus::Running(info)) => {
-                let bytes = match &info.log {
-                    Some(path) => tokio::fs::metadata(path).await.ok().map(|m| m.len()),
-                    None => None,
+            Some(JobStatus::Finished(done)) => {
+                let result = serde_json::from_str::<serde_json::Value>(&done.json).unwrap_or_default();
+                let text = |key| result.get(key).and_then(|v| v.as_str());
+                let log = text("log");
+                let ok = result.get("ok") == Some(&serde_json::Value::Bool(true));
+                let progress = progress::progress_line(log.map(Path::new)).await;
+                let tail = if ok {
+                    None
+                } else {
+                    progress::error_tail(log.map(Path::new), text("stderr").or(text("stdout"))).await
                 };
-                running_job(
-                    info.id,
-                    &info.command,
-                    Some(&info.build_dir),
-                    info.run_ms,
-                    info.log.as_deref(),
-                    bytes,
-                )
+                let status = if ok { "completed" } else { "failed" };
+                job_state(job_id, status, done.run_ms, progress, log, tail)
+            }
+            Some(JobStatus::Running(info)) => {
+                let progress = progress::progress_line(info.log.as_deref()).await;
+                let log = info.log.as_deref().map(|p| p.to_string_lossy().into_owned());
+                job_state(job_id, "running", info.run_ms, progress, log.as_deref(), None)
             }
         }
     }

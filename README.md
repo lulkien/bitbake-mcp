@@ -461,13 +461,28 @@ diagnostics are limited to `-S none` and `-S printdiff`.
 
 ### `job_wait`
 
-Wait for a detached command. `job_id` is required; `wait_secs` is optional and
-must be from 1 to 50 (default 50). A timeout returns `status:"running"`; a
-completed job returns its command result with `status:"finished"`, `job_id`,
-and `run_ms`. Cancelling the `job_wait` request leaves the job running.
+Block for a detached command. `job_id` is required; `timeout` is optional and
+must be from 1 to 55 seconds (default 45, kept under a 60 s client request
+timeout). The call returns as soon as the job finishes or `timeout` elapses.
+If the request carries a `progressToken`, a `notifications/progress` ping is
+sent every 10 seconds while waiting (`progress` = elapsed seconds, `message` =
+the latest task-progress line), so clients that reset their timeout on progress
+keep the call alive.
+
+The payload is compact and never carries raw stdout/stderr:
+
+| Field | Meaning |
+|---|---|
+| `job_id`, `ok`, `status` | `status` is `running`, `completed` or `failed`; `ok` is `false` only for `failed` |
+| `elapsed_seconds` | run time so far (or total, once finished) |
+| `progress` | latest `Currently N running tasks (X of Y)` line from the log, when present |
+| `log` | path of the complete output log, when there is one |
+| `error_tail` | `failed` only: last 30 lines of the output |
+
+Cancelling the `job_wait` request leaves the job running.
 
 ```json
-{ "job_id": 1790308139198, "wait_secs": 20 }
+{ "job_id": 1790308139198, "timeout": 20 }
 ```
 
 ### `job_cancel`

@@ -221,7 +221,10 @@ Invariants — keep every one:
   `BUSY`; finished jobs are retained FIFO up to 16. Jobs are aborted on stdin
   EOF, SIGINT or SIGTERM. `BITBAKE_MCP_DETACH_AFTER_MS` is a test-only override.
   Cancelling a `job_wait` request leaves its job running; use `job_cancel` to
-  stop a detached job.
+  stop a detached job. `job_wait` blocks at most `timeout` seconds (default 45,
+  cap 55), pings `notifications/progress` every 10 s when the request has a
+  progress token, and returns the compact payload built in `src/tools/progress.rs`
+  (never raw stdout/stderr).
 - Log paths in progress are tracked under `ExecContext`'s live-log lock. Pruning
   holds that lock and never removes an in-flight `.log` or `.err` file.
 - Every payload is `ok`-shaped: `call_tool` wraps rmcp's deserialization errors

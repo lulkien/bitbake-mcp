@@ -268,10 +268,11 @@ pub(super) struct BitbakeRecipeReq {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub(super) struct JobWaitReq {
     pub(super) job_id: u64,
-    /// Maximum time to wait, in seconds (1–50). Defaults to 50.
+    /// Maximum time to block, in seconds (1–55). Defaults to 45. Returns
+    /// early when the job finishes.
     #[serde(default)]
-    #[schemars(range(min = 1, max = 50))]
-    pub(super) wait_secs: Option<u64>,
+    #[schemars(range(min = 1, max = 55))]
+    pub(super) timeout: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
